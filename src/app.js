@@ -22,6 +22,39 @@ const PLAYER_UI_OPS = new Set([
     "ContentClassificationContext",
 ]);
 
+// Current player hashes often return "server error" even anonymously.
+// These older persisted queries still succeed and cover the fields the UI reads.
+const PLAYER_UI_FALLBACKS = {
+    VideoPlayer_VODSeekbar: {
+        hash: "c67d32eba8f1c93b02e7efa6a278be46009e390ed5195c02dd0621e4c7ca14ac",
+        variables: vodId => ({ includePrivate: false, vodID: vodId }),
+        query: vodId => `query { video(id: "${vodId}") { id lengthSeconds muteInfo { mutedSegmentConnection { nodes { duration offset } } } } }`,
+    },
+    VideoPlayer_VODSeekbarPreviewVideo: {
+        hash: "07e99e4d56c5a7c67117a154777b0baf85a5ffefa393b213f4bc712ccaf85dd6",
+        variables: vodId => ({ includePrivate: false, videoID: vodId }),
+        query: vodId => `query { video(id: "${vodId}") { id seekPreviewsURL } }`,
+    },
+    VideoPlayer_MutedSegmentsAlertOverlay: {
+        hash: "c36e7400657815f4704e6063d265dff766ed8fc1590361c6d71e4368805e0b49",
+        variables: vodId => ({ vodID: vodId }),
+        query: vodId => `query { video(id: "${vodId}") { id muteInfo { mutedSegmentConnection { nodes { duration offset } } } } }`,
+    },
+    VideoPlayer_ChapterSelectButtonVideo: {
+        hash: "71835d5ef425e154bf282453a926d99b328cdc5e32f36d3a209d0f4778b41203",
+        variables: vodId => ({ includePrivate: false, videoID: vodId }),
+        query: vodId => `query { video(id: "${vodId}") { id lengthSeconds moments(momentRequestType: VIDEO, types: [GAME_CHANGE]) { edges { node { id durationMilliseconds positionMilliseconds type description } } } } }`,
+    },
+    ContentClassificationContext: {
+        hash: "57bb6c1aca3631b2b3e74b1c3c8adbecbbcc3becb70ec52d7c5ef0f90d7c3b02",
+        variables: vodId => ({ clipSlug: "", isStream: false, isClip: false, isVOD: true, vodID: vodId }),
+        query: vodId => `query { video(id: "${vodId}") { id broadcastType game { id name } owner { id displayName } contentClassificationLabels { id localizedName } } }`,
+    },
+    VideoPlayerClipsButtonVODScope: {
+        query: vodId => `query { video(id: "${vodId}") { id owner { id login displayName } } }`,
+    },
+};
+
 function getGqlUrl(input) {
     return input instanceof Request ? input.url : String(input);
 }
@@ -29,6 +62,11 @@ function getGqlUrl(input) {
 function getVodIdFromOp(op) {
     const variables = op?.variables || {};
     return variables.vodID || variables.videoID || variables.vodId || null;
+}
+
+function getVodIdFromPage() {
+    const match = location.pathname.match(/\/videos\/(\d+)/);
+    return match ? match[1] : null;
 }
 
 function collectFailedPlayerOps(entries) {
@@ -39,7 +77,11 @@ function collectFailedPlayerOps(entries) {
     ));
 }
 
-async function retryPlayerOpsAnonymously(url, clientId, ops) {
+function isUsableGqlEntry(entry) {
+    return Boolean(entry?.data && !entry.errors?.length);
+}
+
+async function postGqlAnonymously(url, clientId, body) {
     const response = await oldFetch(url, {
         method: "POST",
         credentials: "omit",
@@ -48,49 +90,59 @@ async function retryPlayerOpsAnonymously(url, clientId, ops) {
             "Accept": "application/json",
             "Content-Type": "application/json",
         },
-        body: JSON.stringify(ops),
+        body: JSON.stringify(body),
     });
 
     const payload = await response.json();
     return Array.isArray(payload) ? payload : [payload];
 }
 
-async function fallbackSeekbarEntry(vodId, clientId) {
-    const response = await oldFetch("https://gql.twitch.tv/gql", {
-        method: "POST",
-        credentials: "omit",
-        headers: {
-            "Client-Id": clientId,
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-            query: `query { video(id: "${vodId}") { id lengthSeconds muteInfo { mutedSegmentConnection { nodes { duration offset } } } } }`,
-        }),
-    });
+function rememberRecovered(map, name, entry) {
+    if (name && isUsableGqlEntry(entry)) {
+        map.set(name, entry);
+    }
+}
 
-    const payload = await response.json();
-    const video = payload?.data?.video;
+async function recoverWithKnownHash(url, clientId, name, vodId) {
+    const fallback = PLAYER_UI_FALLBACKS[name];
+
+    if (!fallback?.hash || !vodId) {
+        return null;
+    }
+
+    const [entry] = await postGqlAnonymously(url, clientId, [{
+        operationName: name,
+        variables: fallback.variables(vodId),
+        extensions: {
+            persistedQuery: {
+                version: 1,
+                sha256Hash: fallback.hash,
+            },
+        },
+    }]);
+
+    return isUsableGqlEntry(entry) ? entry : null;
+}
+
+async function recoverWithQuery(url, clientId, name, vodId) {
+    const fallback = PLAYER_UI_FALLBACKS[name];
+
+    if (!fallback?.query || !vodId) {
+        return null;
+    }
+
+    const [entry] = await postGqlAnonymously(url, clientId, {
+        query: fallback.query(vodId),
+    });
+    const video = entry?.data?.video;
 
     if (!video) {
         return null;
     }
 
     return {
-        data: {
-            video: {
-                id: video.id,
-                lengthSeconds: video.lengthSeconds,
-                muteInfo: {
-                    mutedSegmentConnection: video.muteInfo?.mutedSegmentConnection ?? null,
-                    __typename: "VideoMuteInfo",
-                },
-                __typename: "Video",
-            },
-        },
-        extensions: {
-            operationName: "VideoPlayer_VODSeekbar",
-        },
+        data: { video },
+        extensions: { operationName: name },
     };
 }
 
@@ -126,49 +178,47 @@ window.fetch = async function (input, init) {
     try {
         originalOps = JSON.parse(await requestCopy.text());
     } catch (e) {
-        return response;
+        originalOps = [];
     }
 
     const opsList = Array.isArray(originalOps) ? originalOps : [originalOps];
     const failedNames = new Set(failed.map(entry => entry.extensions.operationName));
     const retryOps = opsList.filter(op => failedNames.has(op?.operationName));
-
-    if (!retryOps.length) {
-        return response;
-    }
-
     const clientId = request.headers.get("Client-Id") ||
         request.headers.get("Client-ID") ||
         "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
     const recoveredByName = new Map();
+    const vodId = retryOps.map(getVodIdFromOp).find(Boolean) || getVodIdFromPage();
 
-    try {
-        const retried = await retryPlayerOpsAnonymously(url, clientId, retryOps);
+    if (retryOps.length) {
+        try {
+            const retried = await postGqlAnonymously(url, clientId, retryOps);
 
-        for (const entry of retried) {
-            const name = entry?.extensions?.operationName;
-            if (name && entry.data && !entry.errors) {
-                recoveredByName.set(name, entry);
+            for (const entry of retried) {
+                rememberRecovered(recoveredByName, entry?.extensions?.operationName, entry);
             }
+        } catch (e) {
+            console.log("[TNS] Unable to replay failed player GraphQL operations", e);
         }
-    } catch (e) {
-        console.log("[TNS] Unable to replay failed player GraphQL operations", e);
     }
 
-    if (!recoveredByName.has("VideoPlayer_VODSeekbar") && failedNames.has("VideoPlayer_VODSeekbar")) {
-        const seekOp = retryOps.find(op => op.operationName === "VideoPlayer_VODSeekbar");
-        const vodId = getVodIdFromOp(seekOp);
+    for (const name of failedNames) {
+        if (recoveredByName.has(name)) {
+            continue;
+        }
 
-        if (vodId) {
-            try {
-                const fallback = await fallbackSeekbarEntry(vodId, clientId);
-                if (fallback) {
-                    recoveredByName.set("VideoPlayer_VODSeekbar", fallback);
-                }
-            } catch (e) {
-                console.log("[TNS] Unable to build seekbar fallback", e);
+        try {
+            const fromHash = await recoverWithKnownHash(url, clientId, name, vodId);
+            if (fromHash) {
+                rememberRecovered(recoveredByName, name, fromHash);
+                continue;
             }
+
+            const fromQuery = await recoverWithQuery(url, clientId, name, vodId);
+            rememberRecovered(recoveredByName, name, fromQuery);
+        } catch (e) {
+            console.log(`[TNS] Unable to recover ${name}`, e);
         }
     }
 
