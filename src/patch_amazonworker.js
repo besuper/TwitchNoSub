@@ -59,7 +59,9 @@ const defaultResolutions = (() => {
         },
         "chunked": {
             "name": "chunked",
-            "resolution": "chunked",
+            // MediaCapabilities rejects RESOLUTION=chunked (width/height become 0).
+            // Source quality is usually 1080p; the actual variant URL is unchanged.
+            "resolution": "1920x1080",
             "frameRate": 60
         }
     };
