@@ -50,8 +50,8 @@ const PLAYER_UI_FALLBACKS = {
         variables: vodId => ({ clipSlug: "", isStream: false, isClip: false, isVOD: true, vodID: vodId }),
         query: vodId => `query { video(id: "${vodId}") { id broadcastType game { id name } owner { id displayName } contentClassificationLabels { id localizedName } } }`,
     },
-    VideoPlayerClipsButtonVODScope: {
-        query: vodId => `query { video(id: "${vodId}") { id owner { id login displayName } } }`,
+        VideoPlayerClipsButtonVODScope: {
+        query: vodId => `query { video(id: "${vodId}") { id scope owner { id login displayName __typename } __typename } }`,
     },
 };
 
